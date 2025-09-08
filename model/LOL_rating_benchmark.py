@@ -25,15 +25,15 @@ import tensorflow as tf
 from tensorflow.keras import layers, models, callbacks, optimizers
 
 # ====== 경로/데이터 설정 ======
-OUTPUT_DIR = Path(r"C:\Users\firej\OneDrive\바탕 화면\python\selenium\daily_tracking\processed\mean-rel")
-TARGET_FUTURE = "mean_rel"
+OUTPUT_DIR = Path(r"C:\Users\firej\OneDrive\바탕 화면\python\selenium\daily_tracking\processed\z-score")
+TARGET_FUTURE = "mean_next5"
 RESULT_CSV = OUTPUT_DIR / f"{TARGET_FUTURE}_benchmark_results.csv"
 SVM_MODEL_DIR = OUTPUT_DIR / "models_svm"; SVM_MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
 
 TIERS = ["iron","bronze","silver","gold","streamer"]
 # BASENAME = "seq10_{TARGET_FUTURE}_{tier}_"
-BASENAME = "mean-rel_seq10_next5_{tier}_"
+BASENAME = "seq10_mean_next5_{tier}_"
 
 # ================================= 공통 유틸 ============================================
 from sklearn.metrics import mean_absolute_error, r2_score
@@ -230,6 +230,8 @@ def prepare_targets(y, M):
 def build_lstm_model(F: int, lstm_units=64, dense_units=64, dropout=0.1):
     inp = layers.Input(shape=(None, F))
     x = layers.Masking(mask_value=0.0)(inp)
+    x = layers.LSTM(lstm_units, return_sequences=True, dropout=dropout)(x)
+    x = layers.LSTM(lstm_units, return_sequences=True, dropout=dropout)(x)
     x = layers.LSTM(lstm_units, return_sequences=True, dropout=dropout)(x)
     x = layers.Dense(dense_units, activation="relu")(x)
     out = layers.Dense(1, activation="linear")(x)
