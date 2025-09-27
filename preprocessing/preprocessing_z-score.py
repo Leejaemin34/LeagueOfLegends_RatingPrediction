@@ -257,59 +257,54 @@ def pack_y(y_blocks: list[np.ndarray], S_max: int):
             Y[u, :s] = yb
     return Y
 
-def process_tier(tier: str, paths_map: dict, ref: pd.DataFrame, num_cols: list[str], score_df: pd.DataFrame, all_champion_ids: list, all_positions: list):
+def process_tier(tier: str, paths_map: dict, ref: pd.DataFrame, num_cols: list[str], score_df: pd.DataFrame, all_positions: list, all_champions: list):
     log(f"===== Tier '{tier}' 처리 시작 ({len(paths_map):,} 명) =====")
     if not paths_map: return
 
-    users_all = sorted(list(paths_map.keys()))
-    train_blocks_X, train_blocks_y, test_blocks_X, test_blocks_y = [], [], [], []
-    users_train, users_test = [], []
+    train_blocks_X, train_blocks_y, users_train = [], [], []
+    test_blocks_X, test_blocks_y, users_test = [], [], []
     feature_names = None
 
-    for name in tqdm(users_all, desc=f"Tier '{tier}' 사용자 처리 중"):
+    for name in tqdm(paths_map.keys(), desc=f"  {tier} Tier 사용자"):
         paths = paths_map.get(name, [])
         if not paths: continue
-
+        
+        load_cols = set(CORE_NUMERIC_FEATURES) | set(OHE_TARGET_COLS)
         rows = []
         for fp in paths:
-            try: j = load_json_utf8(fp)
-            except Exception: continue
-            info, parts = j.get("info", {}), j.get("info", {}).get("participants", [])
-            pick = None
-            for p in parts:
-                g, t, sn = p.get("riotIdGameName"), p.get("riotIdTagline"), p.get("summonerName", "")
-                if g and t and norm_name(f"{g}#{t}") == norm_name(name): pick = p; break
-                if isinstance(sn, str) and "#" in sn and norm_name(sn) == norm_name(name): pick = p; break
+            json_data = load_json_utf8(fp)
+            if not json_data: continue
+            info, participants = json_data.get("info", {}), json_data.get("info", {}).get("participants", [])
+            pick = next((p for p in participants if norm_name(f'{p.get("riotIdGameName", "")}#{p.get("riotIdTagline", "")}') == name or norm_name(p.get("summonerName", "")) == name), None)
             if pick is None: continue
-            r = {"name": norm_name(name), "tier": tier, "start_ts": pd.to_datetime(info.get("gameStartTimestamp"), unit="ms", utc=True)}
+            r = {"name": name, "tier": tier, "start_ts": pd.to_datetime(info.get("gameStartTimestamp"), unit="ms", utc=True, errors='coerce')}
             
-            for c in CORE_NUMERIC_FEATURES:
-                r[c] = pick.get(c, np.nan)
+            challenges = pick.get("challenges", {})
+            for col in load_cols:
+                if col.startswith("ch_"):
+                    r[col] = challenges.get(col[3:], np.nan)
+                else:
+                    r[col] = pick.get(col, np.nan)
             rows.append(r)
         
         if not rows: continue
-
-        df_u = pd.DataFrame(rows)
+        df_u = pd.DataFrame(rows).dropna(subset=['start_ts'])
         df_u.sort_values("start_ts", inplace=True, ignore_index=True)
         df_u["date"] = df_u["start_ts"].dt.tz_convert("Asia/Seoul").dt.floor("D")
         
-        df_u.dropna(subset=MA_TARGET_COLS, inplace=True)
-        
-        ma_cols = []
         for col in MA_TARGET_COLS:
-            if col in df_u.columns:
-                ma_col_name = f"{col}_ma{MA_WINDOW_SIZE}"
-                df_u[ma_col_name] = df_u[col].rolling(window=MA_WINDOW_SIZE).mean()
-                ma_cols.append(ma_col_name)
-        if ma_cols:
-            df_u.dropna(subset=ma_cols, inplace=True)
+            df_u[col] = pd.to_numeric(df_u[col], errors='coerce')
+        df_u.dropna(subset=MA_TARGET_COLS, inplace=True)
+        for col in MA_TARGET_COLS:
+            df_u[f"{col}_ma{MA_WINDOW_SIZE}"] = df_u[col].rolling(window=MA_WINDOW_SIZE, min_periods=MA_WINDOW_SIZE).mean()
+        
+        ma_cols = [f"{c}_ma{MA_WINDOW_SIZE}" for c in MA_TARGET_COLS]
+        df_u.dropna(subset=[c for c in ma_cols if c in df_u.columns], inplace=True)
         
         df_u = attach_tier_scores_asof(df_u, score_df)
         df_u.dropna(subset=['tier_score'], inplace=True)
         
-        if len(df_u) < HIST_LEN + FUT_LEN:
-            print("시퀀스 생성에 필요한 매치 데이터 부족")
-            continue
+        if len(df_u) < HIST_LEN + FUT_LEN: continue
 
         all_ohe_cols = []
         if 'individualPosition' in OHE_TARGET_COLS:
@@ -317,52 +312,64 @@ def process_tier(tier: str, paths_map: dict, ref: pd.DataFrame, num_cols: list[s
             all_ohe_cols.extend(pos_cols)
             df_u['individualPosition'] = pd.Categorical(df_u['individualPosition'], categories=all_positions)
             df_u = pd.concat([df_u, pd.get_dummies(df_u['individualPosition'], prefix='pos')], axis=1)
+        
         if 'championId' in OHE_TARGET_COLS:
-            champ_cols = [f"champ_{c}" for c in all_champion_ids]
+            champ_cols = [f"champ_{c}" for c in all_champions]
             all_ohe_cols.extend(champ_cols)
-            df_u['championId'] = pd.Categorical(df_u['championId'], categories=all_champion_ids)
+            df_u['championId'] = pd.Categorical(df_u['championId'], categories=all_champions)
             df_u = pd.concat([df_u, pd.get_dummies(df_u['championId'], prefix='champ')], axis=1)
 
-        X_u, y_u, ts_u, feat_cols, _ = build_sequences_flat(df_u, ref, num_cols, all_ohe_cols, hist=HIST_LEN, fut_len=FUT_LEN, fut_point=FUT_POINT)
-        
+        X_u, y_u, ts_u, feat_cols, _ = build_sequences_flat(df_u, ref, num_cols, all_ohe_cols, hist=HIST_LEN, fut_len=FUT_LEN)
         if not X_u: continue
-
         if feature_names is None: feature_names = feat_cols
-        X_u, y_u, ts_u = np.asarray(X_u, dtype=np.float32), np.asarray(y_u, dtype=np.float32), pd.to_datetime(pd.Series(ts_u))
-
+        
+        X_u, y_u, ts_u = np.array(X_u), np.array(y_u), pd.Series(ts_u, dtype='datetime64[ns, UTC]')
         cutoff_utc = TRAIN_END_DATE.tz_convert("UTC")
-        is_test, is_train  = ts_u >= cutoff_utc, ts_u < cutoff_utc
+        
+        # <<<<< FIX: UnboundLocalError 수정을 위해 두 줄로 분리 >>>>>
+        is_train = ts_u < cutoff_utc
+        is_test = ~is_train
+        
         if is_train.any():
             train_blocks_X.append(X_u[is_train]); train_blocks_y.append(y_u[is_train]); users_train.append(name)
         if is_test.any():
             test_blocks_X.append(X_u[is_test]); test_blocks_y.append(y_u[is_test]); users_test.append(name)
 
     if not train_blocks_X and not test_blocks_X:
-        log(f"  - '{tier}': 유효한 데이터 샘플이 생성되지 않았습니다.")
-        return
-    
-    feat_dim = (train_blocks_X + test_blocks_X)[0].shape[1]
-    log(f"  - '{tier}': 최종 피처 차원: {feat_dim}, Train 사용자: {len(users_train)}, Test 사용자: {len(users_test)}")
+        log(f"  - '{tier}': 유효한 데이터 샘플이 생성되지 않았습니다."); return [], []
+        
+    log(f"  - '{tier}': 샘플 생성 완료. Train 사용자: {len(users_train)}, Test 사용자: {len(users_test)}")
 
-    Xtr, Mtr = pad_pack_user_blocks(train_blocks_X, feat_dim) if train_blocks_X else (np.empty((0,0,feat_dim)), np.empty((0,0),bool))
-    Ytr = pack_y(train_blocks_y, Xtr.shape[1]) if train_blocks_y else np.empty((0,0))
-    Xte, Mte = pad_pack_user_blocks(test_blocks_X, feat_dim)  if test_blocks_X  else (np.empty((0,0,feat_dim)), np.empty((0,0),bool))
-    Yte = pack_y(test_blocks_y, Xte.shape[1]) if test_blocks_y else np.empty((0,0))
-
-    tier_out = OUTPUT_DIR / tier.lower()
-    tier_out.mkdir(parents=True, exist_ok=True)
+    # =====[ NEW: Tier별 타겟(y) 값 분포 통계 출력 ]=====
+    log(f"\n  --- '{tier}' Tier 타겟(점수 변화량) 분포 통계 ---")
+    all_y_blocks_tier = train_blocks_y + test_blocks_y
+    if all_y_blocks_tier:
+        tier_y_values = np.concatenate(all_y_blocks_tier)
+        y_series = pd.Series(tier_y_values)
+        print("    점수 변화량(y) 기술 통계:")
+        print(y_series.describe().round(4))
+        print(f"\n    평균 절대 변화량 (MAE의 Baseline): {y_series.abs().mean():.4f}")
+        print("    ---------------------------------------------------\n")
+    else:
+        log("  - 생성된 샘플이 없어 통계를 계산할 수 없습니다.\n")
+    # =======================================================
     
-    # ... (payload 생성 로직)
-    target_spec = { "future": TARGET_FUTURE, "type": TARGET_TYPE, "hist_len": HIST_LEN, "fut_len": FUT_LEN, "fut_point": FUT_POINT, "max_abs_delta": MAX_ABS_DELTA if TARGET_TYPE == "delta" else None }
+    feat_dim = len(feature_names)
+    Xtr, Mtr = pad_pack_user_blocks(train_blocks_X, feat_dim)
+    Ytr = pack_y(train_blocks_y, Xtr.shape[1])
+    Xte, Mte = pad_pack_user_blocks(test_blocks_X, feat_dim)
+    Yte = pack_y(test_blocks_y, Xte.shape[1])
+
+    out_dir = OUTPUT_DIR / tier.lower()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target_spec = { "future": TARGET_FUTURE, "type": TARGET_TYPE, "hist_len": HIST_LEN, "fut_len": FUT_LEN }
     payload_tr = { "X": Xtr, "y": Ytr, "mask": Mtr, "users": users_train, "feature_names": feature_names, "target_spec": target_spec }
     payload_te = { "X": Xte, "y": Yte, "mask": Mte, "users": users_test, "feature_names": feature_names, "target_spec": target_spec }
-
-    # 파일 저장
-    f_tr = tier_out / f"seq{HIST_LEN}_{TARGET_FUTURE}_{tier.lower()}_train.pkl"
-    f_te = tier_out / f"seq{HIST_LEN}_{TARGET_FUTURE}_{tier.lower()}_test.pkl"
-    joblib.dump(payload_tr, f_tr, compress=3)
-    joblib.dump(payload_te, f_te, compress=3)
-    log(f"  - 파일 저장 완료: {tier_out}")
+    joblib.dump(payload_tr, out_dir/"train.pkl", compress=3)
+    joblib.dump(payload_te, out_dir/"test.pkl", compress=3)
+    log(f"  - 파일 저장 완료: {out_dir}")
+    
+    return train_blocks_y, test_blocks_y
 
 def main():
     log("==== 데이터 전처리 파이프라인 시작 ====")
